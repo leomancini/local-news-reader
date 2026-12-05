@@ -501,10 +501,10 @@ function shapeRedditPost(p, slug) {
 
   let image = decodeHtmlEntities(p.image || '');
   if (!image && /\.(jpe?g|png|gif|webp)$/i.test(p.url || '')) image = p.url;
-  if (image && image.includes('preview.redd.it') && !image.includes('external-preview')) {
-    const path = image.split('?')[0].replace('https://preview.redd.it/', '');
-    image = 'https://i.redd.it/' + path;
-  }
+  // preview.redd.it (and its cf. mirror) need signed query strings; the same
+  // file is served unsigned from i.redd.it.
+  const previewMatch = image.match(/^https?:\/\/(?:cf\.)?preview\.redd\.it\/([^?]+)/);
+  if (previewMatch) image = 'https://i.redd.it/' + previewMatch[1];
 
   const excerpt = (p.selftext || '').replace(/\s+/g, ' ').trim().slice(0, 200);
   const address = extractAddress(title) || extractAddress(excerpt);
@@ -515,12 +515,28 @@ function shapeRedditPost(p, slug) {
 // (Nov 2026) and blocks server-side reads of its JSON listings, so posts come
 // from Arctic Shift, a third-party Reddit archive that mirrors new posts within
 // minutes. We fetch at most once per hour and cache in memory; failures back
-// off a full hour and keep serving the last good set. Other neighborhoods get
+// off a full hour and keep serving the last good set. That set is also written
+// to disk so a restart followed by a failed fetch doesn't empty the feed, and
+// with nothing at all to serve we retry after a few minutes instead. Other
+// neighborhoods get
 // no Reddit content (and their Reddit tab is hidden in the frontend).
 const REDDIT_ENABLED_SLUG = 'long-island-city';
 const REDDIT_TTL = 60 * 60 * 1000; // 1 hour
+const REDDIT_EMPTY_RETRY = 5 * 60 * 1000; // retry sooner when there's nothing cached
+const REDDIT_CACHE_FILE = new URL('reddit-cache.json', import.meta.url).pathname;
 const ARCTIC_SHIFT_URL = 'https://arctic-shift.photon-reddit.com/api/posts/search';
 let redditCache = { ts: 0, items: [] };
+try {
+  // ts stays 0 so the first request still refetches; this is only the fallback.
+  const saved = JSON.parse(readFileSync(REDDIT_CACHE_FILE, 'utf8'));
+  if (Array.isArray(saved)) redditCache.items = saved;
+} catch {}
+
+// After a failed fetch, wait the full TTL if we have posts to serve, otherwise
+// only REDDIT_EMPTY_RETRY.
+function redditBackoff(now) {
+  redditCache.ts = redditCache.items.length ? now : now - REDDIT_TTL + REDDIT_EMPTY_RETRY;
+}
 let redditInflight = null;
 
 // Pick the best image off a raw Reddit post object: the link preview, the
@@ -578,16 +594,17 @@ async function fetchReddit(slug) {
       });
       if (!resp.ok) {
         console.error(`[reddit] r/${sub} arctic shift HTTP ${resp.status}; serving ${redditCache.items.length} cached`);
-        redditCache.ts = now; // back off an hour even on failure
+        redditBackoff(now);
         return redditCache.items;
       }
       const items = parseArcticShiftPosts(await resp.json()).map(p => shapeRedditPost(p, slug));
       redditCache = { ts: now, items };
+      try { writeFileSync(REDDIT_CACHE_FILE, JSON.stringify(items)); } catch {}
       console.log(`[reddit] r/${sub} arctic shift: ${items.length} posts`);
       return items;
     } catch (e) {
       console.error(`[reddit] r/${sub} arctic shift fetch failed:`, e.message);
-      redditCache.ts = now;
+      redditBackoff(now);
       return redditCache.items;
     } finally {
       redditInflight = null;
