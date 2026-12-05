@@ -994,7 +994,13 @@ function getNeighborhoodPage(slug, ogImage = '') {
     function preloadThumb(src) {
       return new Promise(function(resolve) {
         var img = new Image();
-        img.onload = function() { resolve(img); };
+        img.onload = function() {
+          // Reddit serves a 130x60 "it was probably deleted" placeholder (as a
+          // 404 that still decodes as an image) for removed images. Drop it.
+          var deleted = /(^|\\.)redd\\.it$/.test(new URL(src, location.href).hostname)
+            && img.naturalWidth === 130 && img.naturalHeight === 60;
+          resolve(deleted ? null : img);
+        };
         img.onerror = function() { resolve(null); };
         img.src = src;
       });
