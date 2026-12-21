@@ -1,0 +1,63 @@
+{
+  "$schema": "https://developers.reddit.com/schema/config-file.v1.json",
+  "name": "local-news-reader-2",
+  "server": {
+    "dir": "dist/server",
+    "entry": "index.js"
+  },
+  "permissions": {
+    "reddit": true,
+    "http": {
+      "enable": true,
+      "domains": ["local-news-reader.noshado.ws"]
+    }
+  },
+  "scheduler": {
+    "tasks": {
+      "sync-reddit": {
+        "endpoint": "/internal/scheduler/sync-reddit",
+        "cron": "*/15 * * * *"
+      }
+    }
+  },
+  "triggers": {
+    "onAppInstall": "/internal/on/app/install",
+    "onAppUpgrade": "/internal/on/app/upgrade"
+  },
+  "menu": {
+    "items": [
+      {
+        "label": "[Local News Reader] Sync Reddit posts now",
+        "description": "Read the newest posts and send them to the news reader server.",
+        "location": "subreddit",
+        "forUserType": "moderator",
+        "endpoint": "/internal/on/menu/sync"
+      }
+    ]
+  },
+  "settings": {
+    "global": {
+      "ingestUrl": {
+        "type": "string",
+        "label": "Ingest URL",
+        "helpText": "Where to POST the posts. The server's /ingest/reddit endpoint.",
+        "defaultValue": "https://local-news-reader.noshado.ws/ingest/reddit"
+      },
+      "ingestSecret": {
+        "type": "string",
+        "label": "Ingest secret",
+        "helpText": "Must match INGEST_SECRET in the server's .env. Sent as the X-Ingest-Secret header.",
+        "isSecret": true
+      },
+      "subreddits": {
+        "type": "string",
+        "label": "Subreddits",
+        "helpText": "Comma-separated subreddit names to sync, without r/.",
+        "defaultValue": "longislandcity"
+      }
+    }
+  },
+  "scripts": {
+    "dev": "npm run watch"
+  }
+}
