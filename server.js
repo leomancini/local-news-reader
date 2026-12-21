@@ -513,15 +513,38 @@ function shapeRedditPost(p, slug) {
 
 // Reddit only enables one neighborhood. Reddit shut down its RSS feeds
 // (Nov 2026) and blocks server-side reads of its JSON listings, so posts come
-// from Arctic Shift, a third-party Reddit archive that mirrors new posts within
-// minutes. We fetch at most once per hour and cache in memory; failures back
+// from one of two places:
+//
+//   1. Reddit's official Data API, when REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET
+//      are set (a "script" app from https://www.reddit.com/prefs/apps). This
+//      is the sanctioned route and the one to prefer.
+//   2. Arctic Shift, a third-party Reddit archive, as the fallback when no
+//      credentials are configured or the API call fails. It mirrors new posts
+//      within minutes when healthy, but it is one person's project and has
+//      gone quiet for days at a time (Dec 2026).
+//
+// Either way we fetch at most once per hour and cache in memory; failures back
 // off a full hour and keep serving the last good set. Other neighborhoods get
 // no Reddit content (and their Reddit tab is hidden in the frontend).
 const REDDIT_ENABLED_SLUG = 'long-island-city';
 const REDDIT_TTL = 60 * 60 * 1000; // 1 hour
+const REDDIT_CLIENT_ID = process.env.REDDIT_CLIENT_ID || '';
+const REDDIT_CLIENT_SECRET = process.env.REDDIT_CLIENT_SECRET || '';
+// Reddit asks API clients for a descriptive, unique User-Agent.
+const REDDIT_USER_AGENT = process.env.REDDIT_USER_AGENT || 'web:local-news-reader:1.0 (local Queens news reader)';
+const REDDIT_TOKEN_URL = 'https://www.reddit.com/api/v1/access_token';
+const REDDIT_API_URL = 'https://oauth.reddit.com';
 const ARCTIC_SHIFT_URL = 'https://arctic-shift.photon-reddit.com/api/posts/search';
+// Warn when the newest post we got is older than this: the source is probably
+// stuck, which is otherwise invisible because stale data still looks fine.
+const REDDIT_STALE_AFTER = 2 * 24 * 60 * 60; // seconds
 let redditCache = { ts: 0, items: [] };
 let redditInflight = null;
+let redditToken = { value: '', expiresAt: 0 };
+
+if (!REDDIT_CLIENT_ID || !REDDIT_CLIENT_SECRET) {
+  console.warn('REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET are not set - Reddit posts will come from the Arctic Shift archive only');
+}
 
 // Pick the best image off a raw Reddit post object: the link preview, the
 // first gallery image, or nothing. (Direct image links are handled by
@@ -540,11 +563,12 @@ function redditPostImage(p) {
   return '';
 }
 
-// Reduce Arctic Shift's raw Reddit post objects to what shapeRedditPost accepts,
-// dropping posts that were removed or deleted.
-function parseArcticShiftPosts(json) {
+// Reduce raw Reddit post objects (the same shape from the official API and
+// from Arctic Shift) to what shapeRedditPost accepts, dropping posts that were
+// removed or deleted.
+function parseRedditPosts(rawPosts) {
   const posts = [];
-  for (const p of json?.data || []) {
+  for (const p of rawPosts || []) {
     if (p.removed_by_category) continue;
     const selftext = /^\[(removed|deleted)\]$/.test(p.selftext || '') ? '' : (p.selftext || '');
     posts.push({
@@ -563,6 +587,57 @@ function parseArcticShiftPosts(json) {
   return posts.sort((a, b) => b.created_utc - a.created_utc);
 }
 
+// Application-only OAuth token (client_credentials). Cached until shortly
+// before it expires; Reddit issues them for an hour.
+async function getRedditToken(force = false) {
+  if (!force && redditToken.value && Date.now() < redditToken.expiresAt) return redditToken.value;
+  const basic = Buffer.from(`${REDDIT_CLIENT_ID}:${REDDIT_CLIENT_SECRET}`).toString('base64');
+  const resp = await fetch(REDDIT_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${basic}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': REDDIT_USER_AGENT,
+    },
+    body: 'grant_type=client_credentials',
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!resp.ok) throw new Error(`token HTTP ${resp.status}`);
+  const data = await resp.json();
+  if (!data.access_token) throw new Error(`token response had no access_token (${data.error || 'unknown error'})`);
+  const ttl = Number(data.expires_in) || 3600;
+  redditToken = { value: data.access_token, expiresAt: Date.now() + (ttl - 60) * 1000 };
+  return redditToken.value;
+}
+
+// Newest posts in a subreddit from Reddit's official API. A 401 means the
+// cached token died early; fetch a fresh one and retry once.
+async function fetchRedditOfficial(sub) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await getRedditToken(attempt > 0);
+    const resp = await fetch(`${REDDIT_API_URL}/r/${sub}/new?limit=25&raw_json=1`, {
+      headers: { Authorization: `Bearer ${token}`, 'User-Agent': REDDIT_USER_AGENT },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (resp.status === 401 && attempt === 0) continue;
+    if (!resp.ok) throw new Error(`listing HTTP ${resp.status}`);
+    const json = await resp.json();
+    return parseRedditPosts((json?.data?.children || []).map(c => c?.data).filter(Boolean));
+  }
+  throw new Error('listing HTTP 401 after token refresh');
+}
+
+// Newest posts in a subreddit from the Arctic Shift archive.
+async function fetchRedditArcticShift(sub) {
+  const resp = await fetch(`${ARCTIC_SHIFT_URL}?subreddit=${sub}&limit=25&sort=desc`, {
+    headers: { 'User-Agent': 'local-news-reader', Accept: 'application/json' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const json = await resp.json();
+  return parseRedditPosts(json?.data);
+}
+
 async function fetchReddit(slug) {
   if (slug !== REDDIT_ENABLED_SLUG) return [];
   const now = Date.now();
@@ -571,27 +646,37 @@ async function fetchReddit(slug) {
 
   const sub = slug.replace(/-/g, ''); // longislandcity
   redditInflight = (async () => {
-    try {
-      const resp = await fetch(`${ARCTIC_SHIFT_URL}?subreddit=${sub}&limit=25&sort=desc`, {
-        headers: { 'User-Agent': 'local-news-reader', Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!resp.ok) {
-        console.error(`[reddit] r/${sub} arctic shift HTTP ${resp.status}; serving ${redditCache.items.length} cached`);
+    let posts = null;
+    let via = '';
+    if (REDDIT_CLIENT_ID && REDDIT_CLIENT_SECRET) {
+      try {
+        posts = await fetchRedditOfficial(sub);
+        via = 'reddit api';
+      } catch (e) {
+        console.error(`[reddit] r/${sub} reddit api failed (${e.message}); trying arctic shift`);
+      }
+    }
+    if (!posts) {
+      try {
+        posts = await fetchRedditArcticShift(sub);
+        via = 'arctic shift';
+      } catch (e) {
+        console.error(`[reddit] r/${sub} arctic shift failed (${e.message}); serving ${redditCache.items.length} cached`);
         redditCache.ts = now; // back off an hour even on failure
+        redditInflight = null;
         return redditCache.items;
       }
-      const items = parseArcticShiftPosts(await resp.json()).map(p => shapeRedditPost(p, slug));
-      redditCache = { ts: now, items };
-      console.log(`[reddit] r/${sub} arctic shift: ${items.length} posts`);
-      return items;
-    } catch (e) {
-      console.error(`[reddit] r/${sub} arctic shift fetch failed:`, e.message);
-      redditCache.ts = now;
-      return redditCache.items;
-    } finally {
-      redditInflight = null;
     }
+    const items = posts.map(p => shapeRedditPost(p, slug));
+    redditCache = { ts: now, items };
+    const newest = items[0]?.created || 0;
+    const ageHours = newest ? Math.round((now / 1000 - newest) / 3600) : 0;
+    console.log(`[reddit] r/${sub} via ${via}: ${items.length} posts${newest ? `, newest ${ageHours}h old` : ''}`);
+    if (newest && now / 1000 - newest > REDDIT_STALE_AFTER) {
+      console.warn(`[reddit] r/${sub} newest post from ${via} is ${ageHours}h old; the source may be stuck`);
+    }
+    redditInflight = null;
+    return items;
   })();
   return redditInflight;
 }
