@@ -1,0 +1,27 @@
+{
+  "private": true,
+  "name": "local-news-reader-2",
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "npm run build:server -- --minify",
+    "build:server": "esbuild --bundle --log-level=warning --sourcemap=linked --target=es2023 --format=cjs --outdir=dist/server --platform=node src/server/index.ts",
+    "clean": "rm -rf dist/",
+    "dev": "npm run watch",
+    "playtest": "devvit playtest",
+    "test": "npm run test:types && npm run build",
+    "test:types": "tsc --noEmit",
+    "upload": "npm run clean && npm run build && devvit upload",
+    "watch": "npm run build:server -- --watch=forever"
+  },
+  "devDependencies": {
+    "@devvit/web": "0.15.8",
+    "@types/node": "24.19.4",
+    "devvit": "0.15.8",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
