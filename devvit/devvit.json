@@ -9,7 +9,9 @@
     "reddit": true,
     "http": {
       "enable": true,
-      "domains": ["local-news-reader.noshado.ws"]
+      "domains": [
+        "local-news-reader.noshado.ws"
+      ]
     }
   },
   "scheduler": {
@@ -59,5 +61,8 @@
   },
   "scripts": {
     "dev": "npm run watch"
+  },
+  "dev": {
+    "subreddit": "local_news_reade_dev2"
   }
 }
