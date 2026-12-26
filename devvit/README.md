@@ -1,10 +1,40 @@
 # local-news-reader-2 (Devvit sync app)
 
-A tiny app on Reddit's Developer Platform that keeps the Long Island City
-Reddit tab of the news reader fresh. Reddit no longer serves RSS or anonymous
-JSON listings to servers and gates new Data API apps per account, so instead of
-the server pulling from Reddit, this app runs *inside* Reddit and pushes to the
-server:
+## Overview
+
+Local News Reader is a small website that shows Long Island City neighborhood
+news in one place: local news sites plus the newest posts from
+r/longislandcity. This app is what keeps the Reddit part of that page up to
+date.
+
+It has no posts, no UI and nothing for community members to interact with.
+Every 15 minutes it reads the newest public posts in the configured subreddit
+(title, link, body text, flair, image and posting time) and sends them to the
+Local News Reader server at `local-news-reader.noshado.ws`, which lists them
+with links back to the Reddit threads. It does not send usernames, does not
+read comments, votes or messages, and does not post, comment, vote or
+moderate.
+
+It is for the operator of the Local News Reader only. It is unlisted and is
+not meant to be installed by other communities.
+
+Operational notes:
+
+- The only outside connection is an HTTPS POST to
+  `local-news-reader.noshado.ws/ingest/reddit`, authenticated with a shared
+  secret held in the app's settings.
+- Each batch replaces the previous one on the server, so a post removed or
+  deleted on Reddit drops out of the news reader at the next sync.
+- Moderators of the subreddit where it is installed get one menu item,
+  "Sync Reddit posts now", that runs the same sync on demand.
+- Terms: <https://local-news-reader.noshado.ws/devvit/terms.html>.
+  Privacy: <https://local-news-reader.noshado.ws/devvit/privacy.html>.
+
+## How it works
+
+Reddit no longer serves RSS or anonymous JSON listings to servers and gates
+new Data API apps per account, so instead of the server pulling from Reddit,
+this app runs *inside* Reddit and pushes to the server:
 
 1. Every 15 minutes (`scheduler.tasks` in `devvit.json`) it reads the newest
    25 posts of each configured subreddit with the Devvit Reddit client.
@@ -89,8 +119,19 @@ moderator can install it. Two options:
   subreddit you moderate). The cron runs there and reads r/longislandcity's
   public posts regardless of where the app is installed.
 
-An app only installed on your own test subreddit stays private; it never
-needs to go through `devvit publish` / app review.
+### Submitting for review
+
+`fetch` only works for apps that have passed Reddit's app review, even when
+the app is only installed on your own subreddit. Once the terms and privacy
+links are in the app details form:
+
+```sh
+npx devvit publish           # unlisted by default; do not pass --public
+```
+
+Progress shows under the Review Status tab of the app's page on
+<https://developers.reddit.com>, and Reddit emails when it is approved. Every
+later code change needs another `npx devvit publish`.
 
 ## Day to day
 

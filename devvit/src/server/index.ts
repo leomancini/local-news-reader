@@ -28,7 +28,6 @@ type RawPost = {
   permalink: string;
   created_utc: number;
   selftext: string;
-  author: string;
   link_flair_text: string;
   removed_by_category?: string;
   stickied: boolean;
@@ -160,7 +159,6 @@ function toRawPost(post: Post): RawPost {
     permalink: post.permalink,
     created_utc: Math.floor(post.createdAt.getTime() / 1000),
     selftext: post.body || '',
-    author: post.authorName,
     link_flair_text: post.flair?.text || '',
     removed_by_category: post.removed ? (post.removedByCategory || 'moderator') : post.removedByCategory,
     stickied: post.stickied,
