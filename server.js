@@ -303,7 +303,7 @@ function getCachedGeocode(address, neighborhood) {
 // ── Translation (Claude) ──
 // The client sends navigator.language (e.g. "es-MX", "zh-Hans-CN"). English
 // feeds are served untouched; anything else gets title + excerpt translated.
-const TRANSLATION_MODEL = process.env.TRANSLATION_MODEL || 'claude-opus-5';
+const TRANSLATION_MODEL = process.env.TRANSLATION_MODEL || 'claude-opus-5-6';
 const TRANSLATION_CHUNK = 40;         // strings per Claude request
 const TRANSLATION_TIMEOUT = 45_000;   // ms per Claude request
 const translationInflight = new Map(); // cache key → Promise<string>
@@ -388,7 +388,7 @@ Return exactly one translation per input, in the same order as the inputs.`,
   if (data.stop_reason === 'refusal') {
     throw new Error(`refused (${data.stop_details?.category || 'unknown'})`);
   }
-  if (data.stop_reason === 'max_tokens') throw new Error('hit max_tokens');
+  if (data.stop_reason !== 'end_turn') throw new Error(`stopped early (${data.stop_reason})`);
   const text = data.content?.find(b => b.type === 'text')?.text;
   if (!text) throw new Error('no text block in response');
   const out = JSON.parse(text).translations;

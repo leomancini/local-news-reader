@@ -11,7 +11,7 @@ Copy these into a local `.env` (gitignored):
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `ANTHROPIC_API_KEY` | optional | Translating the feed into the reader's phone language, and geocoding intersections, via Claude. Without it the feed is served in English and geocoding falls back to NYC GeoSearch. |
-| `TRANSLATION_MODEL` | optional | Claude model used for feed translation. Defaults to `claude-opus-5`. |
+| `TRANSLATION_MODEL` | optional | Claude model used for feed translation. Defaults to `claude-opus-5-6`. |
 | `CARTO_API_KEY` | recommended | CARTO basemap tiles. Without it CARTO returns tiles stamped "API KEY REQUIRED". Free key at <https://carto.com/basemaps/apikey>. |
 | `INGEST_SECRET` | recommended | Shared secret the Devvit sync app sends with each batch of Reddit posts (see below). Without it `/ingest/reddit` rejects everything. |
 | `REDDIT_CLIENT_ID` | optional | Reddit Data API credentials, used when no fresh Devvit batch is available (see below). Reddit currently gates new API apps, so these may not be obtainable. |
