@@ -167,7 +167,7 @@ function extractAddress(text) {
 
 // ── Geocoding ──
 // Regular addresses → NYC GeoSearch (free, no API key)
-// Intersections → Claude Haiku (LLM knows NYC geography), with GeoSearch fallback
+// Intersections → Claude Sonnet (LLM knows NYC geography), with GeoSearch fallback
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
 
 // ── Basemap tiles ──
@@ -219,16 +219,32 @@ async function geocodeIntersection(address, neighborhood) {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: 'claude-haiku-4-5',
-        max_tokens: 40,
+        // Haiku 5.5 guesses addresses much less accurately (often 400m+ off).
+        model: 'claude-sonnet-5-6',
+        max_tokens: 4000,
+        output_config: {
+          effort: 'low',
+          format: {
+            type: 'json_schema',
+            schema: {
+              type: 'object',
+              properties: {
+                address: { type: 'string', description: 'For example: 37-11 35th Ave, Astoria, NY 11101' },
+              },
+              required: ['address'],
+              additionalProperties: false,
+            },
+          },
+        },
         messages: [{
           role: 'user',
-          content: `Give me a real street address at or very near the intersection of ${location}. Reply with ONLY the address, nothing else.`,
+          content: `Estimate a street address at or very near the intersection of ${location}. It's only used to place an approximate map pin, so your best guess is fine. Always give one full address, with house number, street, neighborhood, state and ZIP code.`,
         }],
       }),
     });
     const data = await resp.json();
-    const nearbyAddr = data.content?.[0]?.text?.trim();
+    if (data.stop_reason !== 'end_turn') return null;
+    const nearbyAddr = JSON.parse(data.content.find((b) => b.type === 'text').text).address?.trim();
     if (!nearbyAddr) return null;
     // Geocode the LLM-suggested address with NYC GeoSearch for precision
     return await geocodeAddress(nearbyAddr, '');
