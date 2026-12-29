@@ -8,7 +8,6 @@ import { dirname, join } from 'path';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(express.static(join(__dirname, 'public')));
-app.use(express.json({ limit: '5mb' }));
 const port = 3126;
 
 function slugToQuery(slug) {
@@ -508,7 +507,7 @@ function upgradeYimbyImage(url) {
 }
 
 // ── Source fetchers (with caching) ──
-// Shape a raw ingested post into the feed item format used by the frontend.
+// Shape a parsed Reddit post into the feed item format used by the frontend.
 function shapeRedditPost(p, slug) {
   const title = decodeHtmlEntities(p.title || '');
   const link = p.permalink ? `https://www.reddit.com${p.permalink}` : (p.url || '');
@@ -529,78 +528,38 @@ function shapeRedditPost(p, slug) {
 
 // Reddit only enables one neighborhood. Reddit shut down its RSS feeds
 // (Nov 2026) and blocks server-side reads of its JSON listings, so posts come
-// from the first of these that works:
+// from Reddit's official Data API, which needs REDDIT_CLIENT_ID /
+// REDDIT_CLIENT_SECRET (a "script" app from
+// https://www.reddit.com/prefs/apps). Reddit gates new API apps per account,
+// so this may not be available; without credentials there are no Reddit posts
+// and the Reddit tab is hidden.
 //
-//   1. The Devvit sync app in devvit/, which runs on Reddit's Developer
-//      Platform, reads the subreddit every 15 minutes and POSTs the posts to
-//      /ingest/reddit below. Batches are kept in reddit-ingest.json and used
-//      while they are fresh. This is the sanctioned route and the one to prefer.
-//   2. Reddit's official Data API, when REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET
-//      are set (a "script" app from https://www.reddit.com/prefs/apps). Reddit
-//      gates new API apps per account, so this may not be available.
-//   3. Arctic Shift, a third-party Reddit archive. It mirrors new posts within
-//      minutes when healthy, but it is one person's project and has gone quiet
-//      for days at a time (Dec 2026).
-//   4. The last ingested batch, however old, if everything else failed.
-//
-// Either way we refresh at most once per hour (or when a new batch is
-// ingested) and cache in memory; failures back off a full hour and keep
-// serving the last good set. Other neighborhoods get no Reddit content (and
-// their Reddit tab is hidden in the frontend).
+// We refresh at most once per hour and cache in memory; failures back off a
+// full hour and keep serving the last good set. Other neighborhoods get no
+// Reddit content (and their Reddit tab is hidden in the frontend).
 const REDDIT_ENABLED_SLUG = 'long-island-city';
 const REDDIT_TTL = 60 * 60 * 1000; // 1 hour
-// Shared secret the Devvit app sends in the X-Ingest-Secret header.
-const INGEST_SECRET = process.env.INGEST_SECRET || '';
-const REDDIT_STORE_FILE = new URL('reddit-ingest.json', import.meta.url).pathname;
-// An ingested batch counts as fresh for this long. The Devvit app posts every
-// 15 minutes, so anything older means it has stopped and we should fall back.
-const REDDIT_INGEST_FRESH = 3 * 60 * 60 * 1000;
-const REDDIT_INGEST_MAX_POSTS = 100; // per subreddit per batch
 const REDDIT_CLIENT_ID = process.env.REDDIT_CLIENT_ID || '';
 const REDDIT_CLIENT_SECRET = process.env.REDDIT_CLIENT_SECRET || '';
 // Reddit asks API clients for a descriptive, unique User-Agent.
 const REDDIT_USER_AGENT = process.env.REDDIT_USER_AGENT || 'web:local-news-reader:1.0 (local Queens news reader)';
 const REDDIT_TOKEN_URL = 'https://www.reddit.com/api/v1/access_token';
 const REDDIT_API_URL = 'https://oauth.reddit.com';
-const ARCTIC_SHIFT_URL = 'https://arctic-shift.photon-reddit.com/api/posts/search';
 // Warn when the newest post we got is older than this: the source is probably
 // stuck, which is otherwise invisible because stale data still looks fine.
 const REDDIT_STALE_AFTER = 2 * 24 * 60 * 60; // seconds
 let redditCache = { ts: 0, items: [] };
 let redditInflight = null;
 let redditToken = { value: '', expiresAt: 0 };
-const redditStore = new Map(); // subreddit (lowercase) → { posts: [raw], ts }
 
-try {
-  if (existsSync(REDDIT_STORE_FILE)) {
-    const data = JSON.parse(readFileSync(REDDIT_STORE_FILE, 'utf8'));
-    for (const [sub, entry] of Object.entries(data)) {
-      if (entry && Array.isArray(entry.posts)) redditStore.set(sub, { posts: entry.posts, ts: Number(entry.ts) || 0 });
-    }
-    if (redditStore.size) console.log(`Loaded ingested Reddit posts for ${[...redditStore.keys()].map(s => `r/${s}`).join(', ')}`);
-  }
-} catch { /* start fresh */ }
-
-function saveRedditStore() {
-  try {
-    writeFileSync(REDDIT_STORE_FILE, JSON.stringify(Object.fromEntries(redditStore)));
-  } catch (e) {
-    console.error(`[reddit] could not save ${REDDIT_STORE_FILE}: ${e.message}`);
-  }
-}
-
-if (!INGEST_SECRET) {
-  console.warn('INGEST_SECRET is not set - the Devvit sync app cannot deliver Reddit posts (see devvit/README.md)');
-}
 if (!REDDIT_CLIENT_ID || !REDDIT_CLIENT_SECRET) {
-  console.warn('REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET are not set - without ingested posts, Reddit posts will come from the Arctic Shift archive only');
+  console.warn('REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET are not set - there will be no Reddit posts');
 }
 
-// Pick the best image off a raw Reddit post object: an image the Devvit app
-// already resolved, the link preview, the first gallery image, or nothing.
+// Pick the best image off a raw Reddit post object: the link preview, the
+// first gallery image, or nothing.
 // (Direct image links are handled by shapeRedditPost from p.url.)
 function redditPostImage(p) {
-  if (typeof p.image === 'string' && p.image) return p.image;
   const preview = p.preview?.images?.[0]?.source?.url;
   if (preview) return preview;
   const meta = p.media_metadata;
@@ -614,9 +573,8 @@ function redditPostImage(p) {
   return '';
 }
 
-// Reduce raw Reddit post objects (the same shape from the official API, from
-// Arctic Shift and from the Devvit app) to what shapeRedditPost accepts,
-// dropping posts that were removed or deleted.
+// Reduce raw Reddit post objects to what shapeRedditPost accepts, dropping
+// posts that were removed or deleted.
 function parseRedditPosts(rawPosts) {
   const posts = [];
   for (const p of rawPosts || []) {
@@ -678,66 +636,31 @@ async function fetchRedditOfficial(sub) {
   throw new Error('listing HTTP 401 after token refresh');
 }
 
-// Newest posts in a subreddit from the Arctic Shift archive.
-async function fetchRedditArcticShift(sub) {
-  const resp = await fetch(`${ARCTIC_SHIFT_URL}?subreddit=${sub}&limit=25&sort=desc`, {
-    headers: { 'User-Agent': 'local-news-reader', Accept: 'application/json' },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  const json = await resp.json();
-  return parseRedditPosts(json?.data);
-}
-
 async function fetchReddit(slug) {
   if (slug !== REDDIT_ENABLED_SLUG) return [];
+  if (!REDDIT_CLIENT_ID || !REDDIT_CLIENT_SECRET) return [];
   const now = Date.now();
   if (now - redditCache.ts < REDDIT_TTL) return redditCache.items;
   if (redditInflight) return redditInflight;
 
   const sub = slug.replace(/-/g, ''); // longislandcity
   redditInflight = (async () => {
-    let posts = null;
-    let via = '';
-    const ingested = redditStore.get(sub);
-    if (ingested && now - ingested.ts < REDDIT_INGEST_FRESH) {
-      posts = parseRedditPosts(ingested.posts);
-      via = 'devvit';
-    } else if (ingested) {
-      console.warn(`[reddit] r/${sub} last ingested batch is ${Math.round((now - ingested.ts) / 3600000)}h old; the Devvit app may have stopped`);
-    }
-    if (!posts && REDDIT_CLIENT_ID && REDDIT_CLIENT_SECRET) {
-      try {
-        posts = await fetchRedditOfficial(sub);
-        via = 'reddit api';
-      } catch (e) {
-        console.error(`[reddit] r/${sub} reddit api failed (${e.message}); trying arctic shift`);
-      }
-    }
-    if (!posts) {
-      try {
-        posts = await fetchRedditArcticShift(sub);
-        via = 'arctic shift';
-      } catch (e) {
-        if (ingested) {
-          console.error(`[reddit] r/${sub} arctic shift failed (${e.message}); using the stale ingested batch`);
-          posts = parseRedditPosts(ingested.posts);
-          via = 'devvit (stale)';
-        } else {
-          console.error(`[reddit] r/${sub} arctic shift failed (${e.message}); serving ${redditCache.items.length} cached`);
-          redditCache.ts = now; // back off an hour even on failure
-          redditInflight = null;
-          return redditCache.items;
-        }
-      }
+    let posts;
+    try {
+      posts = await fetchRedditOfficial(sub);
+    } catch (e) {
+      console.error(`[reddit] r/${sub} reddit api failed (${e.message}); serving ${redditCache.items.length} cached`);
+      redditCache.ts = now; // back off an hour even on failure
+      redditInflight = null;
+      return redditCache.items;
     }
     const items = posts.map(p => shapeRedditPost(p, slug));
     redditCache = { ts: now, items };
     const newest = items[0]?.created || 0;
     const ageHours = newest ? Math.round((now / 1000 - newest) / 3600) : 0;
-    console.log(`[reddit] r/${sub} via ${via}: ${items.length} posts${newest ? `, newest ${ageHours}h old` : ''}`);
+    console.log(`[reddit] r/${sub}: ${items.length} posts${newest ? `, newest ${ageHours}h old` : ''}`);
     if (newest && now / 1000 - newest > REDDIT_STALE_AFTER) {
-      console.warn(`[reddit] r/${sub} newest post from ${via} is ${ageHours}h old; the source may be stuck`);
+      console.warn(`[reddit] r/${sub} newest post is ${ageHours}h old; the source may be stuck`);
     }
     redditInflight = null;
     return items;
@@ -850,35 +773,6 @@ async function fetchYimby(slug) {
   if (articles.length > 0) setCache(key, articles);
   return articles;
 }
-
-// ── Reddit ingest endpoint (called by the Devvit sync app in devvit/) ──
-// Body: { posts: { <subreddit>: [rawPost, ...], ... } }. Each batch replaces
-// the previous one for that subreddit and the feed cache is invalidated so
-// the next request shows the new posts right away.
-app.post('/ingest/reddit', (req, res) => {
-  if (!INGEST_SECRET || req.get('X-Ingest-Secret') !== INGEST_SECRET) {
-    return res.status(401).json({ error: 'unauthorized' });
-  }
-  const posts = req.body?.posts;
-  if (!posts || typeof posts !== 'object' || Array.isArray(posts)) {
-    return res.status(400).json({ error: 'expected { posts: { subreddit: [...] } }' });
-  }
-  const accepted = {};
-  for (const [name, list] of Object.entries(posts)) {
-    const sub = String(name).toLowerCase().replace(/^r\//, '');
-    if (!/^[a-z0-9_]{1,21}$/.test(sub) || !Array.isArray(list)) continue;
-    const clean = list.filter(p => p && typeof p === 'object' && !Array.isArray(p)).slice(0, REDDIT_INGEST_MAX_POSTS);
-    redditStore.set(sub, { posts: clean, ts: Date.now() });
-    accepted[sub] = clean.length;
-  }
-  if (Object.keys(accepted).length === 0) {
-    return res.status(400).json({ error: 'no valid subreddit lists in body' });
-  }
-  saveRedditStore();
-  redditCache.ts = 0; // re-read from the store on the next feed request
-  console.log(`[reddit] ingested ${Object.entries(accepted).map(([s, n]) => `r/${s}: ${n}`).join(', ')}`);
-  res.json({ ok: true, accepted });
-});
 
 // ── Combined feed endpoint (single request from frontend) ──
 app.get('/api/:neighborhood/feed', async (req, res) => {
@@ -1068,7 +962,7 @@ function getHomePage() {
 <body ontouchstart="">
   <div class="container">
     <h1>Local News Reader</h1>
-    <p>Queens neighborhood news from Reddit, QNS, and YIMBY.</p>
+    <p>Queens neighborhood news from QNS and YIMBY.</p>
     <div class="hood-grid">
       <a href="/long-island-city">Long Island City</a>
       <a href="/astoria">Astoria</a>
@@ -1134,7 +1028,7 @@ function getNeighborhoodPage(slug, ogImage = '') {
         <h1>${displayName}</h1>
         <div class="filter-tabs">
           <button class="filter-tab active" data-source="all">All</button>
-          ${slug === REDDIT_ENABLED_SLUG ? '<button class="filter-tab" data-source="reddit">Reddit</button>' : ''}
+          ${slug === REDDIT_ENABLED_SLUG && REDDIT_CLIENT_ID && REDDIT_CLIENT_SECRET ? '<button class="filter-tab" data-source="reddit">Reddit</button>' : ''}
           <button class="filter-tab" data-source="qns">QNS</button>
           <button class="filter-tab" data-source="yimby">YIMBY</button>
           <button type="button" class="settings-link" aria-label="Settings">
