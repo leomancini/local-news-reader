@@ -668,15 +668,9 @@ async function fetchReddit(slug) {
   return redditInflight;
 }
 
-async function fetchQns(slug) {
-  const key = `qns:${slug}`;
-  const cached = getCached(key);
-  if (cached) return cached;
-
-  const resp = await fetch(`https://qns.com/neighborhoods/${slug}/feed/`, {
-    headers: { 'User-Agent': 'local-news-reader/1.0' }
-  });
-  const xml = await resp.text();
+// Parse a WordPress RSS feed into feed items. getImage picks the image URL
+// out of an item's raw XML, since each site puts it somewhere different.
+function parseRssFeed(xml, source, getImage) {
   const articles = [];
   const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
   let match;
@@ -686,7 +680,6 @@ async function fetchQns(slug) {
     const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
     const pubDateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
     const descMatch = block.match(/<description><!\[CDATA\[([\s\S]*?)\]\]><\/description>/i);
-    const imgMatch = block.match(/<media:content[^>]*url="([^"]*)"[^>]*/i);
     if (titleMatch && linkMatch) {
       let timestamp = 0;
       if (pubDateMatch) {
@@ -698,20 +691,60 @@ async function fetchQns(slug) {
         excerpt = decodeHtmlEntities(descMatch[1].replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim());
         if (excerpt.length > 200) excerpt = excerpt.substring(0, 200) + '…';
       }
-      const rawImg = imgMatch ? decodeHtmlEntities(imgMatch[1]) : '';
       const t = decodeHtmlEntities(titleMatch[1].trim());
       const address = extractAddress(t) || extractAddress(excerpt);
       articles.push({
         title: t,
         url: linkMatch[1].trim(),
         created: timestamp,
-        image: rawImg ? upgradeQnsImage(rawImg) : '',
+        image: getImage(block),
         excerpt,
-        source: 'qns',
+        source,
         address,
       });
     }
   }
+  return articles;
+}
+
+async function fetchQns(slug) {
+  const key = `qns:${slug}`;
+  const cached = getCached(key);
+  if (cached) return cached;
+
+  const resp = await fetch(`https://qns.com/neighborhoods/${slug}/feed/`, {
+    headers: { 'User-Agent': 'local-news-reader/1.0' }
+  });
+  const xml = await resp.text();
+  const articles = parseRssFeed(xml, 'qns', block => {
+    const m = block.match(/<media:content[^>]*url="([^"]*)"[^>]*/i);
+    return m ? upgradeQnsImage(decodeHtmlEntities(m[1])) : '';
+  });
+  if (articles.length > 0) setCache(key, articles);
+  return articles;
+}
+
+// LIC Talk is a blog about Long Island City only, so other neighborhoods get
+// nothing from it (and no LIC Talk tab).
+const LICTALK_SLUG = 'long-island-city';
+
+async function fetchLicTalk(slug) {
+  if (slug !== LICTALK_SLUG) return [];
+  const key = `lictalk:${slug}`;
+  const cached = getCached(key);
+  if (cached) return cached;
+
+  const resp = await fetch('https://lictalk.com/feed/', {
+    headers: { 'User-Agent': 'local-news-reader/1.0' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!resp.ok) throw new Error(`LIC Talk HTTP ${resp.status}`);
+  const xml = await resp.text();
+  // The feed has no media tags; use the first image in the post body.
+  const articles = parseRssFeed(xml, 'lictalk', block => {
+    const m = block.match(/<img[^>]*\ssrc="([^"]*)"/i);
+    return m ? decodeHtmlEntities(m[1]) : '';
+  });
   if (articles.length > 0) setCache(key, articles);
   return articles;
 }
@@ -786,10 +819,11 @@ app.get('/api/:neighborhood/feed', async (req, res) => {
   res.set('Cache-Control', 'no-store');
 
   try {
-    const [reddit, qns, yimby] = await Promise.allSettled([
+    const [reddit, qns, yimby, licTalk] = await Promise.allSettled([
       fetchReddit(slug),
       fetchQns(slug),
       fetchYimby(slug),
+      fetchLicTalk(slug),
     ]);
 
     // Shallow-copy: the source fetchers return their cached arrays, and the
@@ -798,6 +832,7 @@ app.get('/api/:neighborhood/feed', async (req, res) => {
       ...(reddit.status === 'fulfilled' ? reddit.value : []),
       ...(qns.status === 'fulfilled' ? qns.value : []),
       ...(yimby.status === 'fulfilled' ? yimby.value : []),
+      ...(licTalk.status === 'fulfilled' ? licTalk.value : []),
     ].map(item => ({ ...item }));
 
     items.sort((a, b) => (b.created || 0) - (a.created || 0));
@@ -1031,6 +1066,7 @@ function getNeighborhoodPage(slug, ogImage = '') {
           ${slug === REDDIT_ENABLED_SLUG && REDDIT_CLIENT_ID && REDDIT_CLIENT_SECRET ? '<button class="filter-tab" data-source="reddit">Reddit</button>' : ''}
           <button class="filter-tab" data-source="qns">QNS</button>
           <button class="filter-tab" data-source="yimby">YIMBY</button>
+          ${slug === LICTALK_SLUG ? '<button class="filter-tab" data-source="lictalk">LIC Talk</button>' : ''}
           <button type="button" class="settings-link" aria-label="Settings">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
@@ -1214,7 +1250,7 @@ function getNeighborhoodPage(slug, ogImage = '') {
       if ((crime && !showCrime()) || sourceHidden) li.style.display = 'none';
 
       const date = item.created ? timeAgo(item.created) : '';
-      const sourceLabel = { reddit: 'Reddit', qns: 'QNS', yimby: 'YIMBY' }[item.source] || '';
+      const sourceLabel = { reddit: 'Reddit', qns: 'QNS', yimby: 'YIMBY', lictalk: 'LIC Talk' }[item.source] || '';
 
       const mapId = 'map-' + (mapCounter++);
       const hasCoords = item.lat && item.lng;
